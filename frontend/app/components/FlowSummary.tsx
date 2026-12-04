@@ -1,16 +1,16 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { motion } from "framer-motion";
-import { AssetsBreakdown, FlowSummary as FlowSummaryType, UsdValuation } from "../../lib/scoring";
-import { ArrowDownLeft, ArrowUpRight, Activity, Coins, ArrowLeftRight } from "lucide-react";
-
-const COINGECKO_URL = "https://api.coingecko.com/api/v3/simple/price?ids=stellar&vs_currencies=usd";
+import { AssetsBreakdown, FlowSummary as FlowSummaryType, UsdValuation, WalletHolding, formatTransactionCount, assetKindsLabel } from "../../lib/scoring";
+import { ArrowDownLeft, ArrowUpRight, Activity, Coins, ArrowLeftRight, ChevronDown } from "lucide-react";
+import { useXlmPrice } from "../../lib/useXlmPrice";
 
 interface FlowSummaryProps {
   data: FlowSummaryType | null;
   assets?: AssetsBreakdown;
   usd?: UsdValuation;
+  holdings?: WalletHolding[];
   isLoading?: boolean;
   className?: string;
 }
@@ -21,18 +21,6 @@ function formatAmount(n: number, maxFrac = 2): string {
 
 function formatUsd(n: number): string {
   return `$${n.toLocaleString(undefined, { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`;
-}
-
-// Fetch XLM price from CoinGecko (frontend fallback)
-async function fetchXlmPrice(): Promise<number | null> {
-  try {
-    const res = await fetch(COINGECKO_URL, { signal: AbortSignal.timeout(4000) });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { stellar?: { usd?: number } };
-    return data?.stellar?.usd ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function directionCaption(dir: { XLM: number; USDC: number; other: unknown[] }): string {
@@ -49,15 +37,54 @@ function directionCaption(dir: { XLM: number; USDC: number; other: unknown[] }):
   return parts.length > 0 ? parts.join(" · ") : "—";
 }
 
-export default function FlowSummary({ data, assets, usd, isLoading, className = "" }: FlowSummaryProps) {
-  const [frontendPrice, setFrontendPrice] = useState<number | null>(null);
+function StatHint({ text }: { text: string }) {
+  const [pinned, setPinned] = useState(false);
 
-  // Fetch XLM price from frontend if backend didn't provide it
-  useEffect(() => {
-    if (!usd?.xlmPriceUsd && assets) {
-      fetchXlmPrice().then(setFrontendPrice);
-    }
-  }, [usd?.xlmPriceUsd, assets]);
+  return (
+    <span
+      className="relative inline-flex group/hint"
+      onMouseEnter={() => {}}
+    >
+      <button
+        onClick={() => setPinned((p) => !p)}
+        aria-label="More info"
+        className="p-0.5 rounded transition-colors hover:bg-[var(--surface)]"
+        style={{ color: "var(--foreground-dim)" }}
+      >
+        <ChevronDown size={12} />
+      </button>
+      {(pinned) && (
+        <span
+          className="absolute top-full left-0 mt-1 z-50 w-56 p-2.5 rounded-lg text-left shadow-lg"
+          style={{
+            background: "var(--card)",
+            border: "1px solid var(--border)",
+            color: "var(--foreground-muted)",
+            fontSize: 11,
+            lineHeight: 1.5,
+          }}
+        >
+          {text}
+        </span>
+      )}
+      <span
+        className="absolute top-full left-0 mt-1 z-50 w-56 p-2.5 rounded-lg text-left shadow-lg pointer-events-none opacity-0 group-hover/hint:opacity-100 transition-opacity"
+        style={{
+          background: "var(--card)",
+          border: "1px solid var(--border)",
+          color: "var(--foreground-muted)",
+          fontSize: 11,
+          lineHeight: 1.5,
+        }}
+      >
+        {text}
+      </span>
+    </span>
+  );
+}
+
+export default function FlowSummary({ data, assets, usd, holdings, isLoading, className = "" }: FlowSummaryProps) {
+  const xlmPrice = useXlmPrice(usd);
 
   if (isLoading) {
     return (
@@ -71,8 +98,6 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
 
   if (!data) return null;
 
-  // Use backend price, or fallback to frontend-fetched price
-  const xlmPrice = usd?.xlmPriceUsd ?? frontendPrice;
   const hasPrice = xlmPrice !== null;
 
   // Calculate USD totals using the price
@@ -95,6 +120,8 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
   const inflowColor = hasUsd && inflowUsd !== null ? "#22c55e" : "var(--foreground)";
   const outflowColor = hasUsd && outflowUsd !== null ? "#ef4444" : "var(--foreground)";
 
+  const showOutflowHint = hasUsd && outflowUsd !== null && inflowUsd !== null && outflowUsd > inflowUsd * 2;
+
   // Format swaps for display. When there are multiple distinct pairs, include
   // per-pair counts so "USDC → XLM (2) · XLM → USDC (1)" is readable at a glance.
   const showSwapCounts = (data.swaps?.length ?? 0) > 1;
@@ -107,7 +134,15 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
         .join(" · ")
     : null;
   
-  const stats = [
+  const stats: {
+    label: string;
+    primary: string;
+    caption: string | null;
+    icon: typeof ArrowDownLeft;
+    color: string;
+    isPrimaryUsd: boolean | undefined;
+    hint?: string;
+  }[] = [
     {
       label: "Total Inflow",
       primary: inflowPrimary,
@@ -123,23 +158,25 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
       icon: ArrowUpRight,
       color: outflowColor,
       isPrimaryUsd: hasUsd && outflowUsd !== null,
+      hint: showOutflowHint
+        ? "Inflow and outflow are independent totals — they don't need to balance. A higher outflow means the wallet spent more than it received during this period."
+        : undefined,
     },
     {
       label: "Transactions",
-      primary: data.transactionCount.toString(),
+      primary: formatTransactionCount(data.transactionCount),
       caption: null,
       icon: Activity,
       color: "var(--primary)",
       isPrimaryUsd: false,
+      hint: "Transaction count includes all on-chain operations (payments, account setup, etc.). The Transactions page shows only payment transfers — the counts may differ.",
     },
     {
       label: "Assets",
-      primary: assets ? assetCountLabel(assets) : ",",
+      primary: assetKindsLabel(assets, holdings),
       caption: xlmPrice
         ? `XLM = ${formatUsd(xlmPrice)}`
-        : frontendPrice
-          ? `XLM = ${formatUsd(frontendPrice)}`
-          : "XLM price unavailable",
+        : "XLM price unavailable",
       icon: Coins,
       color: "var(--foreground)",
       isPrimaryUsd: false,
@@ -178,6 +215,7 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
               >
                 {stat.label}
               </span>
+              {stat.hint && <StatHint text={stat.hint} />}
             </div>
             <p 
               style={{ 
@@ -209,23 +247,11 @@ export default function FlowSummary({ data, assets, usd, isLoading, className = 
             : ""}
         </p>
       )}
-      {!usd?.note && (usd?.xlmPriceUsd || frontendPrice) && (
+      {!usd?.note && xlmPrice && (
         <p style={{ color: "var(--foreground-dim)", fontSize: 11 }} className="italic">
           XLM price fetched via CoinGecko
         </p>
       )}
     </div>
   );
-}
-
-function assetCountLabel(assets: AssetsBreakdown): string {
-  const kinds = new Set<string>();
-  for (const dir of [assets.inflow, assets.outflow]) {
-    if (dir.XLM > 0) kinds.add("XLM");
-    if (dir.USDC > 0) kinds.add("USDC");
-    for (const o of dir.other) kinds.add(o.code);
-  }
-  if (kinds.size === 0) return "None";
-  if (kinds.size <= 3) return Array.from(kinds).join(", ");
-  return `${kinds.size} assets`;
 }
